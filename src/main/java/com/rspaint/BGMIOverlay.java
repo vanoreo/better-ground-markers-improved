@@ -4,13 +4,9 @@ import com.google.gson.Gson;
 import com.google.gson.reflect.TypeToken;
 import com.rspaint.RsPaintPlugin.Stroke;
 import com.rspaint.RsPaintPlugin.StrokePoint;
-import java.awt.BasicStroke;
-import java.awt.Color;
-import java.awt.Dimension;
-import java.awt.Graphics2D;
-import java.awt.Polygon;
-import java.awt.event.KeyEvent;
-import java.awt.event.MouseEvent;
+
+import java.awt.*;
+import java.awt.event.*;
 import java.awt.geom.Ellipse2D;
 import java.awt.geom.Point2D;
 import java.util.ArrayList;
@@ -19,11 +15,13 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.stream.Collectors;
 import javax.inject.Inject;
-import javax.swing.SwingUtilities;
-import com.rspaint.ui.ColorToolbarButton;
-import com.rspaint.ui.NewColorToolbarButton;
+import javax.swing.*;
+
+import com.rspaint.ui.*;
+import com.rspaint.util.Brush;
 import net.runelite.api.Client;
 import net.runelite.api.GameState;
 import net.runelite.api.MenuAction;
@@ -37,6 +35,9 @@ import net.runelite.api.events.ClientTick;
 import net.runelite.api.events.GameStateChanged;
 import net.runelite.client.config.ConfigManager;
 import net.runelite.client.eventbus.Subscribe;
+import net.runelite.client.game.chatbox.ChatboxPanelManager;
+import net.runelite.client.game.chatbox.ChatboxTextInput;
+import net.runelite.client.game.chatbox.ChatboxTextMenuInput;
 import net.runelite.client.input.KeyListener;
 import net.runelite.client.input.MouseListener;
 import net.runelite.client.ui.components.colorpicker.ColorPickerManager;
@@ -54,18 +55,28 @@ public class BGMIOverlay extends Overlay implements MouseListener, KeyListener
 	@Inject private ConfigManager configManager;
 	@Inject private Gson gson;
 	@Inject private ColorPickerManager colorPickerManager;
+    @Inject private ChatboxPanelManager chatboxPanelManager;
 
 	static class pf extends Point2D.Float { pf(float x, float y) { super(x, y);} }
 	static pf pf(float x, float y) { return new pf(x, y); }
 	static pf pf(Point p) { return new pf(p.getX(), p.getY()); }
 
+
+
     // State variables
+    boolean painting;
+
     boolean dDown = false;      // draw keybind is held.
     boolean drawing = false;    // mouse is down and drawing.
     boolean eDown = false;      // erase keybind is held.
     boolean erasing = false;    // mouse is down and erasing.
     boolean drawable = false;   // last menu entries contained WALK.
     Stroke currentStroke = null;
+
+
+
+    Brush brush = new Brush();
+    Toolbar toolbar = new Toolbar();
 
     // Designated "New Color" button
     NewColorToolbarButton newColorToolbarButton = new NewColorToolbarButton(0);
@@ -105,18 +116,10 @@ public class BGMIOverlay extends Overlay implements MouseListener, KeyListener
 
 		// Ui hit test.
 		boolean showUi = eDown || dDown || drawing || erasing;
-		boolean overUi = false;
-		if (showUi) {
-            if (newColorToolbarButton.mouseOver(client)){
-                overUi = true;
-            }
-            for (ColorToolbarButton button : colorPalette){
-                if (button.mouseOver(client)){
-                    overUi = true;
-                    break;
-                }
-            }
-		}
+        boolean overUi = false;
+        if (showUi) {
+            overUi = toolbar.mouseOverAny(client);
+        }
 
 		// get tile.
 		Tile tile = client.getTopLevelWorldView().getSelectedSceneTile();
@@ -164,13 +167,8 @@ public class BGMIOverlay extends Overlay implements MouseListener, KeyListener
 				if (drawing) {
 					if (currentStroke == null) {
 						currentStroke = new Stroke();
-                        currentStroke.color = null;
-                        for (ColorToolbarButton button : colorPalette){
-                            if (button.isSelected()){
-                                currentStroke.color = button.getColor();
-                            }
-                        }
-						currentStroke.strokeWidth = 1.0f;
+                        currentStroke.color = toolbar.getPrimaryColor();
+						currentStroke.strokeWidth = toolbar.getStroke();
 						strokesByRegion.computeIfAbsent(new WorldPoint(tilex, tiley, 0).getRegionID(), k -> new ArrayList<>()).add(currentStroke);
 					}
 					currentStroke.pts.add(new StrokePoint(tilex, tiley, sub.x, sub.y));
@@ -191,18 +189,15 @@ public class BGMIOverlay extends Overlay implements MouseListener, KeyListener
 					graphics.draw(new Ellipse2D.Float(mx - 10, my - 10, 20, 20));
 				} else if ((dDown || drawing) && ground != null) {
                     // Draw brush point
-                    for (ColorToolbarButton button : colorPalette){
-                        if (button.isSelected()){
-                            graphics.setColor(button.getColor());
-                        }
-                    }
-					graphics.drawRect((int) ground.x - 1, (int) ground.y - 1, 2, 2);
+                    graphics.setColor(toolbar.getPrimaryColor());
+                    graphics.setPaint(toolbar.getPrimaryColor());
+                    int currentStrokeSize = (int)toolbar.getStroke();
+                    graphics.fill(new Ellipse2D.Float(mx - (currentStrokeSize / 2), my - (currentStrokeSize / 2), currentStrokeSize, currentStrokeSize));
 				}
 			}
 
             // Draw overlay buttons
-            newColorToolbarButton.draw(graphics, client);
-            drawPalette();
+            toolbar.draw(graphics, client);
 
 		}
 
@@ -228,59 +223,79 @@ public class BGMIOverlay extends Overlay implements MouseListener, KeyListener
 		if (!dDown && !eDown && !drawing && !erasing || client.isMenuOpen()) return;
 
         Color selectedColor = Color.WHITE;
-
-        // If a new color has been requested, add it to the list and make it active
-        if (newColorToolbarButton.getNewColor() != null){
-            colorPalette.remove(colorPalette.size() - 1);
-            for (ColorToolbarButton button : colorPalette){
-                button.setIndex(button.getIndex() + 1);
-                button.setSelected(false);
-            }
-            ColorToolbarButton buttonToAdd = new ColorToolbarButton(1, newColorToolbarButton.getNewColor());
-            buttonToAdd.setSelected(true);
-            colorPalette.add(0, buttonToAdd);
-            newColorToolbarButton.setNewColor(null);
-        }
-
         // Add menu entries
-        if (newColorToolbarButton.mouseOver(client)) {
-            client.createMenuEntry(-1).setOption("New color").onClick(me -> pickColor(newColorToolbarButton));
 
+        ToolbarButton mouseOverButton = toolbar.getMouseOverButton(client);
+        // If i'm over a toolbar button
+        if (mouseOverButton != null) {
+            client.setMenuEntries(
+                Arrays.stream(
+                    client.getMenuEntries()
+                ).filter(
+            me -> me.getType() == MenuAction.CANCEL
+                ).collect(Collectors.toList()
+                ).toArray(new MenuEntry[]{})
+            );
+            client.createMenuEntry(1).setOption(
+                    ColorUtil.wrapWithColorTag(
+                        mouseOverButton.getToolTipText(), Color.WHITE
+                    )
+            ).onClick(me -> {
+                toolbar.select(mouseOverButton);
+            });
         }
 
-        // For each of the buttons
-        for (ColorToolbarButton button : colorPalette){
-            if (button.mouseOver(client)){
-                client.setMenuEntries(
-                        Arrays.stream(
-                                client.getMenuEntries()
-                        ).filter(
-                                me -> me.getType() == MenuAction.CANCEL
-                        ).collect(Collectors.toList()
-                        ).toArray(new MenuEntry[]{})
-                );
-
-                client.createMenuEntry(1).setOption(ColorUtil.wrapWithColorTag("Select color", button.getColor())).onClick(me -> {
-                    button.setSelected(true);
-                });
-            }
-            selectedColor = button.isSelected() ? button.getColor() : Color.WHITE;
+        // If we're in editing mode
+        else if (dDown || eDown){
+            // Add text to the right click menu
+            client.createMenuEntry(-1).setOption(
+                dDown ? ColorUtil.wrapWithColorTag("Draw", selectedColor) : "Erase"
+            ).setType(
+                MenuAction.CC_OP
+            );
+            // If its walkable it's drawable
+            this.drawable = Arrays.stream(
+                client.getMenuEntries()
+            ).anyMatch(
+        entry -> entry.getType() == MenuAction.WALK
+            );
         }
-
-		if ((dDown || eDown) && Arrays.stream(client.getMenuEntries()).anyMatch(entry -> entry.getType() == MenuAction.WALK)) {
-			client.createMenuEntry(-1).setOption(dDown ? ColorUtil.wrapWithColorTag("Draw", selectedColor) : "Erase").setType(MenuAction.CC_OP);
-			this.drawable = true;
-		} else {
-			this.drawable = false;
-		}
 	}
 
-    public void pickColor(NewColorToolbarButton button){
+    // Simple number picker
+    public void pickStroke(){
+        ChatboxTextInput chatboxInput = null;
+        chatboxInput = chatboxPanelManager.openTextInput("Enter Stroke Size (1-99)");
+        chatboxInput.onDone( s -> {
+            if (!s.isEmpty()){
+                toolbar.setStroke(Double.parseDouble(s));
+            }
+        });
+        ChatboxTextInput finalChatboxTextInput = chatboxInput;
+        chatboxInput.onChanged(s -> {
+            // Input must be numeric (or empty)
+            if (!s.matches("^[0-9]{0,2}$")) {
+                finalChatboxTextInput.value("");
+            }
+            // Input must be between 1 and 99
+            else if (!s.isEmpty()){
+                if (Integer.parseInt(s) > 99 || Integer.parseInt(s) < 1) {
+                    System.out.println(s);
+                    finalChatboxTextInput.value("");
+                }
+            }
+        });
+        // Reassign it here to deal with any changes that happen in lambda
+        chatboxInput = finalChatboxTextInput;
+        chatboxInput.build();
+    }
+
+    public void pickColor(ColorToolbarButton button){
         SwingUtilities.invokeLater(() ->
         {
             RuneliteColorPicker colorPicker = colorPickerManager.create(client, Color.decode("#FFFFFF"),
-                    "Select color", true);
-            colorPicker.setOnClose(button::setNewColor);
+                    "Select color", false);
+            colorPicker.setOnClose(button::setColor);
             colorPicker.setVisible(true);
         });
     }
@@ -385,12 +400,17 @@ public class BGMIOverlay extends Overlay implements MouseListener, KeyListener
 		int count = 0;
 		for (Map.Entry<Integer, List<Stroke>> entry : strokesByRegion.entrySet())
 		{
+            // For each stroke in the region
 			List<Stroke> strokes = entry.getValue();
 			for (Stroke s : strokes)
 			{
 				graphics.setColor(s.color);
-				graphics.setStroke(new BasicStroke((float) s.strokeWidth));
+                // Set the stroke to be rounded it looks nicer
+                BasicStroke basicStroke = new BasicStroke((float) s.strokeWidth, BasicStroke.CAP_ROUND, BasicStroke.JOIN_ROUND);
+				graphics.setStroke(basicStroke);
+                // Start the stroke
 				lastx = lasty = -1;
+                // For each point along the line
 				for (StrokePoint p : s.pts)
 				{
 					count++;
@@ -442,12 +462,20 @@ public class BGMIOverlay extends Overlay implements MouseListener, KeyListener
 								toErase.add(s);
 							}
 						}
+
+
+                        // Default is AlphaComposite.SRC_OVER
+                        // Draw the line segment substroke from previous coord to current coord
+                        //graphics.setComposite(AlphaComposite.getInstance(AlphaComposite.SRC_OVER, 0.5f));
+
 						graphics.drawLine(lastx, lasty, screenx, screeny);
 					}
 					lastx = screenx;
 					lasty = screeny;
 				}
-			}
+                // Change the stroke back to base for the UI to render right
+			    graphics.setStroke(new BasicStroke(1));
+            }
 
 			if (!toErase.isEmpty()) {
 				strokes.removeAll(toErase);
@@ -517,29 +545,13 @@ public class BGMIOverlay extends Overlay implements MouseListener, KeyListener
 	{
 		if (e.getButton() != MouseEvent.BUTTON1 || client.isMenuOpen()) return e;
 
-        if (newColorToolbarButton.mouseOver(client)){
-            pickColor(newColorToolbarButton);
+        // Gets whatever button the mouse is currently over
+        ToolbarButton mouseoverButton = toolbar.getMouseOverButton(client);
+        if (mouseoverButton != null){
+            toolbar.select(mouseoverButton);
         }
 
-        boolean anyButtonMouseover = false;
-        // Update selection state
-        for (ColorToolbarButton button : colorPalette){
-            if (button.mouseOver(client)){
-                anyButtonMouseover = true;
-            }
-        }
-        for (ColorToolbarButton button : colorPalette){
-            if (button.mouseOver(client)){
-                button.setSelected(true);
-            }
-            else{
-                if (anyButtonMouseover) {
-                    button.setSelected(false);
-                }
-            }
-        }
-
-		if (this.drawable) {
+		else if (this.drawable) {
 			if (dDown) drawing = true;
 			else if (eDown) erasing = true;
 		}
@@ -552,19 +564,40 @@ public class BGMIOverlay extends Overlay implements MouseListener, KeyListener
 	{
 		if (e.getButton() != MouseEvent.BUTTON1) return e;
 
-        // Get the currently selected button
-        ColorToolbarButton selectedButton = null;
-        for  (ColorToolbarButton button : colorPalette){
-            if (button.isSelected()) {
-                selectedButton = button;
-            }
-        }
-        // If you've dragged the mouse onto an unselected color, reorder them
-        for  (ColorToolbarButton button : colorPalette){
-            if (selectedButton != null && button.mouseOver(client)) {
-                if (!button.isSelected()){
-                    button.onDrag(selectedButton);
+
+        ToolbarButton mouseoverButton = toolbar.getMouseOverButton(client);
+        ToolbarButton selectedButton = toolbar.getSelectedButton();
+        if (mouseoverButton != null){
+            // Did they click shape?
+            if (mouseoverButton instanceof ShapeToolbarButton){
+                // Had they just clicked shape? Cycle it to the next shape
+                if (selectedButton instanceof ShapeToolbarButton){
+                    ((ShapeToolbarButton) selectedButton).cycleSelectedShape();
                 }
+            }
+            if (mouseoverButton instanceof BrushToolbarButton){
+                ((BrushToolbarButton) mouseoverButton).cycleBrushState();
+                toggleDrawMode();
+            }
+            // Did they click stroke select?
+            if (mouseoverButton instanceof StrokeSizeToolbarButton){
+                pickStroke();
+            }
+            // Did they click a color select?
+            if (mouseoverButton instanceof ColorToolbarButton) {
+                ColorToolbarButton colorButton = (ColorToolbarButton) mouseoverButton;
+                // If the selected button is the same as the one that was just clicked, pick color
+                if (colorButton.isSelected()) {
+                    pickColor(colorButton);
+                }
+                else{
+                    // If they dragged the secondary onto the primary, swap them
+                    if (selectedButton instanceof ColorToolbarButton) {
+                        ColorToolbarButton selectedColorButton = (ColorToolbarButton) selectedButton;
+                        selectedColorButton.onDrag(colorButton);
+                    }
+                }
+
             }
         }
 
@@ -574,25 +607,26 @@ public class BGMIOverlay extends Overlay implements MouseListener, KeyListener
 		return e;
 	}
 
+    public void toggleDrawMode(){
+        dDown = dDown ?  false : true;
+        eDown = !dDown;
+    }
+
     // Toggle draw mode
 	@Override
 	public void keyPressed(KeyEvent e)
 	{
 		if (config.drawKeybind().matches(e)) {
-            dDown = dDown ?  false : true;
-            eDown = false;
-		} else if (config.eraseKeybind().matches(e)) {
-			eDown = eDown ? false : true;
-            dDown = false;
+            if (dDown || eDown){
+                dDown = false;
+                eDown = false;
+            }
+            else{
+                dDown = true;
+                eDown = false;
+            }
 		}
 	}
-
-    // Draws the color palette
-    public void drawPalette(){
-        for (ColorToolbarButton button : colorPalette){
-            button.draw(graphics, client);
-        }
-    }
 
     // Initialize buttons and get config info
 	public void startUp() {

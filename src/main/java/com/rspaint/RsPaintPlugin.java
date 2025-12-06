@@ -69,6 +69,7 @@ public class RsPaintPlugin extends Plugin
 		float subx, suby;
 	}
 
+    // A stroke is just a collection of points with a color and size
 	static class Stroke {
 		List<StrokePoint> pts = new ArrayList<>();
 		Color color;

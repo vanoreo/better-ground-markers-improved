@@ -10,12 +10,9 @@ public class ColorToolbarButton extends ToolbarButton {
     @Setter @Getter
     private Color color;
 
-    @Setter @Getter
-    private boolean selected;
-
-
     public ColorToolbarButton(int index, Color color) {
         super(index);
+        this.toolTipText = "Select color";
         if (color == null) {
             this.color = Color.LIGHT_GRAY;
         }
@@ -25,22 +22,11 @@ public class ColorToolbarButton extends ToolbarButton {
     }
 
     @Override public void draw(Graphics2D g, Client ctx) {
-        if (this.selected){
-            this.bounds.grow(2, 2);
-        }
         if (this.color != null) {
             g.setColor(this.color);
             g.fill(this.bounds);
-        }
-        if (mouseOver(ctx) || isSelected()){
-            g.setColor(Color.WHITE);
-        }
-        else{
             g.setColor(Color.GRAY);
-        }
-        g.draw(this.bounds);
-        if (this.selected){
-            this.bounds.grow(-2, -2);
+            g.draw(this.bounds);
         }
     }
 
